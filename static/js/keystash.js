@@ -43,3 +43,16 @@ export async function readStash(userId) {
 }
 
 export const clearStash = (userId) => store.del('kv', 'stash:' + userId).catch(() => {});
+
+/** Beliebige Daten mit dem gerätegebundenen (nicht auslesbaren) Schlüssel verschlüsseln – für Ratchet-Zustand und Prekeys. */
+export async function sealBlob(label, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('vela-e2e-v1|' + label) }, await deviceKey(), enc.encode(text));
+  return { v: 1, iv, ct };
+}
+export async function openBlob(label, rec) {
+  if (!rec || rec.v !== 1) return null;
+  try {
+    return dec.decode(await subtle.decrypt({ name: 'AES-GCM', iv: rec.iv, additionalData: enc.encode('vela-e2e-v1|' + label) }, await deviceKey(), rec.ct));
+  } catch { return null; }
+}

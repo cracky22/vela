@@ -141,12 +141,22 @@ fun SettingsScreen(repo: Repo, onBack: () -> Unit) {
                 if (vault) OutlinedButton({ vaultDialog = false }) { Text("Deaktivieren") }
             }
             HorizontalDivider()
-            Text("Geräte", style = MaterialTheme.typography.titleMedium)
+            Text("Geräte & Web-Zugang", style = MaterialTheme.typography.titleMedium)
+            var webAccess by remember { mutableStateOf(repo.me.value?.webAccess == true) }
+            SwitchRow("Chat auch im Web nutzen", webAccess) { webAccess = it; repo.bg { repo.setWebAccess(it) } }
             Text(
-                "Mit dem Handy ein neues Gerät (z. B. Vela-Web) anmelden: Auf dem neuen Gerät „Mit QR-Code anmelden“ wählen, dann hier scannen.",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                "Standardmäßig ist dein Konto nur in dieser App nutzbar. Wenn du das aktivierst, kannst du dich zusätzlich im Web anmelden. " +
+                    "Jedes Gerät bekommt eigene Sitzungsschlüssel; Nachrichten werden für alle deine Geräte einzeln verschlüsselt. " +
+                    "Einmalbilder bleiben in der App: im Web siehst du sie nicht. Beim Ausschalten werden alle Web-Sitzungen sofort beendet.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Button({ showScan = true }, Modifier.fillMaxWidth()) { Text("Neues Gerät anmelden (QR scannen)") }
+            if (webAccess) {
+                Text(
+                    "Neues Gerät anmelden: Im Web „Mit QR-Code anmelden“ wählen, dann hier scannen.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button({ showScan = true }, Modifier.fillMaxWidth()) { Text("Neues Gerät anmelden (QR scannen)") }
+            }
             HorizontalDivider()
             Text("Verlauf auf diesem Gerät", style = MaterialTheme.typography.titleMedium)
             SwitchRow("Nachrichten lokal speichern", keepHistory) { keepHistory = it; repo.store.keepHistory = it; if (it) repo.persistAllLoaded() }

@@ -36,7 +36,7 @@ Fertige APK: `Build ▸ Build Bundle(s)/APK(s) ▸ Build APK(s)` → `app/build/
 ## Bedienung & Optik
 
 * **Antworten aus der Benachrichtigung**: Konversations-Benachrichtigung mit Antwortfeld und „Als gelesen markieren“.
-* **Animationen**: federnde Nachrichten, animierte Häkchen, Tipp-Punkte, Mikrofon↔Senden-Morph, Seitenwechsel, einklappende Kopfzeile.
+* **Animationen**: federnde Nachrichten, animierte Häkchen, Tipp-Punkte, Mikrofon↔Senden-Morph, Seitenwechsel, feste Kopfzeile.
 * **Wischen nach rechts** auf einer Nachricht = Antworten.
 * **Haptisches Feedback** (Einstellungen ▸ Bedienung abschaltbar).
 * Optik im Stil von Material 3 Expressive (große Rundungen, kräftige Schriften, Chips, ausfahrender FAB).
@@ -57,3 +57,13 @@ Fertige APK: `Build ▸ Build Bundle(s)/APK(s) ▸ Build APK(s)` → `app/build/
 * **Schlüsseltresor** in den Einstellungen einrichten, aktualisieren und deaktivieren.
 * **Chat-Suche**, **Inhalte ausblenden**, **Linkvorschau** (vom Absender mitgeschickt), Timer-Anzeige für verschwindende Nachrichten.
 * Live-Typing und Sende-Fortschritt bleiben über der Eingabe sichtbar; Upload **abbrechen**; Ladebalken für ältere Nachrichten; Pull-to-Refresh.
+
+
+## Version 2.0 – Änderungen (siehe SPEC-v2.md im Projektordner)
+- Chatliste hat eine **feste** Titelleiste (kein Einklappen/Ziehen mehr).
+- **Einmalbilder**: zusätzlich zur gesicherten Dialog-Fläche wird das ganze Fenster mit FLAG_SECURE geschützt, die Vorschau in „Zuletzt verwendet“ ist aus, ab Android 14 schließt eine erkannte Bildschirmaufnahme die Ansicht (Berechtigung DETECT_SCREEN_CAPTURE).
+- **Ratchet-Chat** (PQXDH mit X25519 + ML-KEM-768, Double Ratchet, Ed25519-signierte Prekeys) für 1:1-Chats; Gerät und Prekeys werden beim Start beim Server angemeldet.
+- **Web-Zugang** ist standardmäßig aus: Einstellungen ▸ „Chat auch im Web nutzen“.
+- Technisches Padding für Nachrichten und Dateien.
+- BouncyCastle wurde auf 1.80 angehoben (ML-KEM). Gegenprobe zur JavaScript-Version: `./gradlew testDebugUnitTest` (RatchetVectorsTest).
+- Der lokale Verlauf ist jetzt immer aktiv (Ratchet-Nachrichten lassen sich nur einmal entschlüsseln).

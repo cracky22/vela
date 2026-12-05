@@ -18,11 +18,14 @@ class ConnectionManager:
     def __init__(self) -> None:
         self._conns: dict[str, set[WebSocket]] = defaultdict(set)
         self._tasks: set[asyncio.Task] = set()
+        self._plat: dict[WebSocket, str] = {}
 
-    def add(self, user_id: str, ws: WebSocket) -> None:
+    def add(self, user_id: str, ws: WebSocket, platform: str = "web") -> None:
         self._conns[user_id].add(ws)
+        self._plat[ws] = platform
 
     def remove(self, user_id: str, ws: WebSocket) -> None:
+        self._plat.pop(ws, None)
         conns = self._conns.get(user_id)
         if conns is not None:
             conns.discard(ws)
@@ -61,6 +64,21 @@ class ConnectionManager:
             except Exception:
                 pass
             self.remove(user_id, ws)
+
+    async def close_platform(self, user_id: str, platform: str, code: int = 4403) -> None:
+        for ws in list(self._conns.get(user_id, ())):
+            if self._plat.get(ws) == platform:
+                try:
+                    await ws.close(code=code)
+                except Exception:
+                    pass
+                self.remove(user_id, ws)
+
+    def close_platform_from_thread(self, user_id: str, platform: str) -> None:
+        try:
+            anyio.from_thread.run(self.close_platform, user_id, platform)
+        except RuntimeError:
+            pass
 
     def close_user_from_thread(self, user_id: str) -> None:
         try:
