@@ -9,7 +9,11 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import de.cracky.vela.core.Crypto
 import de.cracky.vela.core.CryptoError
+import de.cracky.vela.core.E2e
 import de.cracky.vela.core.Kdf
+import de.cracky.vela.core.KeyChangedError
+import de.cracky.vela.core.ProtoError
+import de.cracky.vela.core.Ratchet
 import de.cracky.vela.core.randomId
 import de.cracky.vela.net.Api
 import de.cracky.vela.net.ApiError
