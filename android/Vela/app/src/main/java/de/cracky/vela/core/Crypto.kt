@@ -96,7 +96,8 @@ object Crypto {
             .put("x", ew.affineX.fixed32()).put("y", ew.affineY.fixed32()).put("ext", true)
         val json = JSONObject().put("v", 2).put("bits", bits)
             .put("encPub", rsa.public.encoded.b64()).put("sigPub", ec.public.encoded.b64())
-            .put("encJwk", encJwk).put("sigJwk", sigJwk).toString()
+            .put("encJwk", encJwk).put("sigJwk", sigJwk)
+            .put("ik", Ratchet.newIk().secretsJson()).toString()   // Ratchet-Identität v2 (Ed25519 + X25519)
         return parseIdentity(json)
     }
 
@@ -407,7 +408,7 @@ object Crypto {
     fun envelopeKeyVersion(envelope: String): Int = try { JSONObject(envelope).optInt("kv", 1) } catch (e: Exception) { 1 }
 
     // ------------------------------------------------------------------ Dateien
-    class FileKey(val key: String, val nonce: String, val chunk: Int)
+    class FileKey(val key: String, val nonce: String, val chunk: Int, val psize: Long = 0)
 
     private fun chunkIv(prefix: ByteArray, i: Int): ByteArray {
         val iv = ByteArray(12)
@@ -430,7 +431,24 @@ object Crypto {
      * Verschlüsselt [input] blockweise in die Datei [dst]. Um zu wissen, welcher Block der letzte ist,
      * wird immer ein Block vorausgelesen.
      */
-    fun encryptFile(input: InputStream, dst: File, onProgress: ((Long) -> Unit)? = null): FileKey {
+    /** Liefert nach dem eigentlichen Inhalt [extra] zufällige Bytes (Padding der Dateigröße). */
+    private class RandomTail(private val src: InputStream, private var extra: Long) : InputStream() {
+        private var srcDone = false
+        private val rnd = java.security.SecureRandom()
+        override fun read(): Int { val b = ByteArray(1); return if (read(b, 0, 1) < 0) -1 else b[0].toInt() and 255 }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (!srcDone) { val n = src.read(b, off, len); if (n >= 0) return n; srcDone = true }
+            if (extra <= 0) return -1
+            val n = minOf(len.toLong(), extra).toInt()
+            val tmp = ByteArray(n); rnd.nextBytes(tmp); System.arraycopy(tmp, 0, b, off, n); extra -= n
+            return n
+        }
+    }
+
+    /** [plainLen] ≥ 0: Datei wird auf die Padmé-Länge mit Zufallsdaten aufgefüllt (versteckt die genaue Größe, ≤ 12 % Mehrgröße). */
+    fun encryptFile(source: InputStream, dst: File, plainLen: Long = -1, onProgress: ((Long) -> Unit)? = null): FileKey {
+        val padded = if (plainLen >= 0) Ratchet.padmeLen(plainLen) else 0L
+        val input: InputStream = if (plainLen >= 0 && padded > plainLen) RandomTail(source, padded - plainLen) else source
         val key = randomBytes(32)
         val prefix = randomBytes(8)
         dst.outputStream().buffered().use { out ->
@@ -450,16 +468,17 @@ object Crypto {
                 val tmp = cur; cur = next; next = tmp; curLen = nextLen; i++
             }
         }
-        return FileKey(key.b64(), prefix.b64(), FILE_CHUNK)
+        return FileKey(key.b64(), prefix.b64(), FILE_CHUNK, if (plainLen >= 0) maxOf(padded, plainLen) else 0L)
     }
 
     /** Entschlüsselt die Cipher-Datei [src] in den Stream [out]. */
-    fun decryptFile(src: File, fk: FileKey, out: OutputStream, onProgress: ((Float) -> Unit)? = null) {
+    fun decryptFile(src: File, fk: FileKey, out: OutputStream, plainLen: Long = -1, onProgress: ((Float) -> Unit)? = null) {
         val key = fk.key.unb64()
         val prefix = fk.nonce.unb64()
         val encChunk = fk.chunk + 16
         val size = src.length()
         val n = maxOf(1L, (size + encChunk - 1) / encChunk).toInt()
+        var written = 0L
         src.inputStream().buffered().use { input ->
             val buf = ByteArray(encChunk)
             for (i in 0 until n) {
@@ -470,7 +489,8 @@ object Crypto {
                 } catch (e: Exception) {
                     throw CryptoError("file_corrupt", "Datei beschädigt oder manipuliert")
                 }
-                out.write(pt)
+                val keep = if (plainLen >= 0) minOf(pt.size.toLong(), maxOf(0L, plainLen - written)).toInt() else pt.size
+                out.write(pt, 0, keep); written += keep
                 onProgress?.invoke((i + 1f) / n)
             }
         }

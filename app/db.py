@@ -132,6 +132,29 @@ CREATE TABLE IF NOT EXISTS group_messages (
 CREATE INDEX IF NOT EXISTS idx_gmsg ON group_messages(group_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_gmsg_exp ON group_messages(expires_at);
 
+
+CREATE TABLE IF NOT EXISTS devices (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform    TEXT NOT NULL CHECK (platform IN ('android','web')),
+    spk_id      INTEGER NOT NULL,
+    spk_pub     TEXT NOT NULL,
+    spk_sig     TEXT NOT NULL,
+    pq_id       INTEGER NOT NULL,
+    pq_pub      TEXT NOT NULL,
+    pq_sig      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    seen_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+
+CREATE TABLE IF NOT EXISTS prekeys (
+    device_id   TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    id          INTEGER NOT NULL,
+    pub         TEXT NOT NULL,
+    PRIMARY KEY (device_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS status_views (
     status_id   TEXT NOT NULL REFERENCES statuses(id) ON DELETE CASCADE,
     viewer_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -156,6 +179,13 @@ MIGRATIONS = [
     ("users", "vault_blob", "TEXT"),
     ("users", "vault_auth", "TEXT"),
     ("users", "vault_at", "INTEGER"),
+    # Version 2.0 (Ratchet / Mehrgeräte)
+    ("users", "web_access", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "ik_sig", "TEXT"),
+    ("users", "ik_dh", "TEXT"),
+    ("users", "ik_bind", "TEXT"),
+    ("sessions", "platform", "TEXT NOT NULL DEFAULT 'web'"),
+    ("sessions", "device_id", "TEXT"),
 ]
 
 
@@ -204,6 +234,9 @@ def init() -> None:
         cols = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            if (table, column) == ("users", "web_access"):
+                # Bestehende Konten behalten ihren Web-Zugang (niemand wird ausgesperrt); neue Konten starten mit 0.
+                c.execute("UPDATE users SET web_access=1")
     c.close()
 
 

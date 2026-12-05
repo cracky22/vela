@@ -6,6 +6,8 @@ import {
   throttle, isTouch, vibrate,
 } from './util.js';
 import { api, ApiError, uploadBlob, downloadBuffer, BASE_PATH } from './api.js';
+import * as E2E from './e2e.js';
+import { readStash } from './keystash.js';
 import {
   cryptoAvailable, sealMessage, openMessage, encryptFile, decryptFile, importSigPub, safetyNumber, shortFingerprint, FILE_CHUNK,
 } from './crypto.js';
@@ -90,9 +92,34 @@ async function afterLogin() {
   const stored = await store.get('identity', S.me.id).catch(() => null);
   if (stored && stored.keyVersion === S.me.key_version && stored.encPubB64 === S.me.enc_pub) {
     S.keys = stored;
+    await initE2E();
     return enterApp();
   }
   renderRestore({ onLogout: () => logout(false) });
+}
+
+// Ratchet-Protokoll v2: Identität (Ed25519/X25519) laden, Gerät beim Server anmelden, Prekeys pflegen.
+async function initE2E() {
+  S.ik = null; S.dev = null;
+  try {
+    await E2E.loadIk();
+    if (!S.ik) {
+      const st = await readStash(S.me.id).catch(() => null);   // per QR gekoppelt: Identität steckt im Schlüsselpaket
+      if (st?.identity?.ik) await E2E.saveIkFromIdentity(st.identity);
+    }
+    if (!S.ik && !S.me.ik_sig) await E2E.storeIk(E2E.newIk());   // Konto ohne v2-Identität: neue erzeugen
+    if (S.ik && !S.me.ik_sig) await E2E.uploadIdentity(S.ik);
+    if (await E2E.ensureDevice()) E2E.maintainPrekeys();
+  } catch (e) { console.warn('Ratchet-Protokoll nicht verfügbar:', e); }
+}
+
+const healed = new Map();
+/** Nach einem Entschlüsselungsfehler: Sitzung verwerfen und dem Absender still eine neue anbieten. */
+async function healSession(uid, dev) {
+  const k = uid + ':' + dev;
+  if (Date.now() - (healed.get(k) || 0) < 60_000) return;
+  healed.set(k, Date.now());
+  try { await E2E.resetSession(uid, dev); await sendPayload(uid, { t: 'ctl', k: 'ping' }, { silent: true }); } catch { /* später */ }
 }
 
 function renderNoCrypto() {
@@ -733,6 +760,18 @@ function decode(m) {
       const cached = await cacheGet(m.id);
       if (cached) return cached;
     }
+    if (E2E.isV2Envelope(m.envelope)) {
+      if (!E2E.e2eAvailable()) return { error: 'Ratchet-Schlüssel fehlen auf diesem Gerät – bitte per QR-Code von der Android-App koppeln' };
+      try {
+        const payload = await E2E.openDm({ envelope: m.envelope, id: m.id, from: m.from });
+        const res = { payload };
+        cachePut(m.id, res);
+        return res;
+      } catch (e) {
+        if (e.code === 'decrypt' || e.code === 'no_prekey') { try { healSession(m.from, JSON.parse(m.envelope).d); } catch { /* ignorieren */ } }
+        return { error: e.message || 'Entschlüsselung fehlgeschlagen' };
+      }
+    }
     try {
       const verifyKey = await verifyKeyFor(m);
       if (!verifyKey) return { error: 'Absender-Schlüssel unbekannt oder geändert – bitte Sicherheitsnummer prüfen' };
@@ -1083,8 +1122,7 @@ function buildMessageRow(m, d, reactions, edit, first, last, group, c) {
     if (m.viewed_at) bubble.append(h('span', { class: 'vo-label' }, icon('eye1', 18), ' Einmalansicht · geöffnet'), meta);
     else if (mine) bubble.append(h('span', { class: 'vo-label' }, icon('eye1', 18), ' Einmalansicht gesendet'), meta);
     else {
-      bubble.append(h('button', { class: 'vo-open', type: 'button', onclick: () => openViewOnce(m) },
-        h('span', { class: 'vo-badge' }, '1'), h('span', {}, 'Einmalansicht – tippen zum Öffnen')), meta);
+      bubble.append(h('span', { class: 'vo-label' }, icon('eye1', 18), ' Einmalbild – nur in der Android-App sichtbar'), meta);
     }
   } else if (!d || d.error) {
     bubble.classList.add('error');
@@ -1278,10 +1316,11 @@ function renderTyping() {
 export async function getFile(meta, onProgress) {
   const hit = S.blobs.get(meta.id);
   if (hit) return hit;
-  const nChunks = Math.max(1, Math.ceil(meta.size / (meta.chunk || FILE_CHUNK)));
-  const cipher = await downloadBuffer(meta.id, meta.size + 16 * nChunks, (v) => onProgress?.(v * 0.85, 'Laden …'));
+  const dlen = meta.psize || meta.size;   // psize = aufgefüllte Länge (Padding)
+  const nChunks = Math.max(1, Math.ceil(dlen / (meta.chunk || FILE_CHUNK)));
+  const cipher = await downloadBuffer(meta.id, dlen + 16 * nChunks, (v) => onProgress?.(v * 0.85, 'Laden …'));
   onProgress?.(0.9, 'Entschlüsseln …');
-  const plain = await decryptFile(cipher, meta, (v) => onProgress?.(0.85 + v * 0.15, 'Entschlüsseln …'));
+  const plain = await decryptFile(cipher, { ...meta, len: meta.size }, (v) => onProgress?.(0.85 + v * 0.15, 'Entschlüsseln …'));
   const blob = new Blob([plain], { type: meta.mime || 'application/octet-stream' });
   const entry = { blob, url: URL.createObjectURL(blob) };
   S.blobs.set(meta.id, entry);
@@ -1484,36 +1523,9 @@ export function openViewer({ url, blob, name, caption, viewOnce = false, text = 
   v.focus();
 }
 
-async function openViewOnce(m) {
-  const ok = await confirm('Einmalansicht öffnen?', 'Du kannst den Inhalt nur jetzt ansehen. Beim Öffnen wird er vom Server gelöscht und beim Schließen auch von diesem Gerät. Bitte respektiere die Privatsphäre des Absenders – Bildschirmfotos lassen sich im Browser nicht vollständig verhindern.', { ok: 'Öffnen', icon: 'eye1' });
-  if (!ok) return;
-  const pgr = progress({ value: null, label: 'Wird entschlüsselt …' });
-  const wait = dialog({ body: pgr.el, dismissible: false });
-  let payload, file = null;
-  try {
-    const verifyKey = await verifyKeyFor(m);
-    ({ payload } = await openMessage({ envelope: m.envelope, id: m.id, from: m.from, to: m.to, me: S.me.id, decKey: S.keys.encPriv, verifyKey }));
-    if (payload.t === 'image') {
-      const nChunks = Math.max(1, Math.ceil(payload.file.size / (payload.file.chunk || FILE_CHUNK)));
-      const cipher = await downloadBuffer(payload.file.id, payload.file.size + 16 * nChunks, (v) => pgr.set(v * 0.9, 'Laden …'));
-      const plain = await decryptFile(cipher, payload.file);
-      file = new Blob([plain], { type: payload.file.mime });
-      plain.fill(0);
-    }
-    await api(`/messages/${m.id}/viewed`, { method: 'POST' });
-  } catch (e) {
-    wait.close();
-    snackbar(e.message || 'Öffnen fehlgeschlagen');
-    return;
-  }
-  wait.close();
-  m.viewed_at = Date.now(); m.envelope = null;
-  const url = file ? URL.createObjectURL(file) : null;
-  openViewer({
-    url, viewOnce: true, text: payload.t === 'text' ? payload.body : null, caption: payload.caption,
-    onClose: () => { if (url) URL.revokeObjectURL(url); payload = null; file = null; renderMessages(); },
-  });
-}
+// Einmalansichten werden im Web bewusst nicht angezeigt (nur Android-App, dort mit Screenshot-Sperre).
+// Das Senden bleibt möglich. Es gibt hier keinen Öffnen-Pfad mehr – der Server bekommt von hier nie ein „viewed“.
+function openViewOnce() { snackbar('Einmalbilder lassen sich nur in der Android-App öffnen.'); }
 
 // ---------------------------------------------------------------- Reaktionen & Menüs
 function reactionBar(m, close) {
@@ -1753,8 +1765,21 @@ export async function sendPayload(convId, payload, { viewOnce = false, silent = 
     recipients = [{ id: c.id, encPub: pin.encPub }]; // immer an den ANGEHEFTETEN Schlüssel
     if (!viewOnce) recipients.push({ id: S.me.id, encPub: S.keys.encPubB64 });
   }
-  const envelope = await sealMessage({ id, from: S.me.id, to, payload, recipients, signKey: S.keys.sigPriv, kv: S.me.key_version });
-  const local = { id, from: S.me.id, to, group, envelope: viewOnce ? null : envelope, view_once: viewOnce, silent, ts: Date.now(), pending: true, _send: { envelope, files, payload } };
+  const v2 = !group && E2E.e2eAvailable() && await E2E.peerSupportsV2(to);
+  let envelope;
+  try {
+    envelope = v2 ? await E2E.sealDm({ id, to, payload, viewOnce })
+      : await sealMessage({ id, from: S.me.id, to, payload, recipients, signKey: S.keys.sigPriv, kv: S.me.key_version });
+  } catch (e) {
+    if (e.code === 'ik_changed') {
+      const ok = await confirm('Sicherheitsschlüssel geändert', `${e.message} Vergleiche die Sicherheitsnummer mit deinem Kontakt. Trotzdem weiter verschlüsseln?`, { ok: 'Neuen Schlüssel vertrauen', danger: true, icon: 'warn' });
+      if (!ok) throw new Error('Senden abgebrochen – Schlüssel nicht bestätigt');
+      await E2E.acceptIkChange(to);
+      return sendPayload(convId, payload, { viewOnce, silent, files });
+    }
+    throw e;
+  }
+  const local = { id, from: S.me.id, to, group, envelope: viewOnce ? null : envelope, view_once: viewOnce, silent, ts: Date.now(), pending: true, _send: { envelope, files, payload, v2, viewOnce } };
   if (!viewOnce) {
     const res = { payload };
     S.decoded.set(id, Promise.resolve(res));
@@ -1773,6 +1798,12 @@ async function deliver(local, retried = false) {
     addMessage(res);
   } catch (e) {
     if (e.status === 409) return; // bereits zugestellt
+    if (e.status === 412 && local._send.v2 && !retried) {
+      // Geräteliste hat sich geändert (neues/entferntes Gerät): neu verschlüsseln und noch einmal senden
+      local._send.envelope = await E2E.sealDm({ id: local.id, to: local.to, payload: local._send.payload, viewOnce: local.view_once });
+      if (!local.view_once) local.envelope = local._send.envelope;
+      return deliver(local, true);
+    }
     if (local.group && e.status === 400 && !retried) {
       // Mitgliederliste hat sich geändert: neu laden und für die aktuellen Mitglieder neu verschlüsseln
       await loadGroups();
@@ -1852,7 +1883,7 @@ export async function uploadEncrypted(blob, u) {
     const rate = v * enc.blob.size / Math.max(0.1, secs);
     u?.prog.set(0.15 + v * 0.85, `Hochladen … ${Math.round(v * 100)} % · ${fmtBytes(rate)}/s`);
   }, u?.cancel.signal);
-  return { id: up.id, key: enc.key, nonce: enc.nonce, chunk: enc.chunk, size: blob.size };
+  return { id: up.id, key: enc.key, nonce: enc.nonce, chunk: enc.chunk, size: blob.size, psize: enc.psize };
 }
 
 async function sendImage(file, viewOnce) {
@@ -2047,7 +2078,10 @@ const sendTypingNow = throttle(async () => {
   if (!c || S.changed.has(id) || !pin) return;
   const msg = { type: 'typing', to: id, state: 'typing' };
   if (S.me.settings.live_typing && !S.viewOnce) {
-    msg.preview = await sealMessage({ id: 'preview', from: S.me.id, to: id, payload: { t: 'draft', body: text.slice(-280) }, recipients: [{ id, encPub: pin.encPub }], signKey: S.keys.sigPriv, kv: S.me.key_version });
+    msg.preview = (E2E.e2eAvailable() && await E2E.peerSupportsV2(id))
+      ? await E2E.sealPreviewFor(id, text.slice(-280)).catch(() => null)
+      : await sealMessage({ id: 'preview', from: S.me.id, to: id, payload: { t: 'draft', body: text.slice(-280) }, recipients: [{ id, encPub: pin.encPub }], signKey: S.keys.sigPriv, kv: S.me.key_version });
+    if (!msg.preview) delete msg.preview;
   }
   if (S.chat === id && el.input?.value.trim()) { S.ws.send(JSON.stringify(msg)); typingActive = true; }
 }, 350);
@@ -2081,9 +2115,13 @@ async function onTyping(ev) {
     let preview = null;
     if (ev.preview) {
       try {
-        const pin = S.pins.get(ev.from);
-        const { payload } = await openMessage({ envelope: ev.preview, id: 'preview', from: ev.from, to: S.me.id, me: S.me.id, decKey: S.keys.encPriv, verifyKey: await importSigPub(pin.sigPub) });
-        preview = payload.t === 'draft' ? payload.body : null;
+        let payload;
+        if (E2E.isV2Envelope(ev.preview)) payload = await E2E.openPreviewFrom(ev.from, ev.preview);
+        else {
+          const pin = S.pins.get(ev.from);
+          ({ payload } = await openMessage({ envelope: ev.preview, id: 'preview', from: ev.from, to: S.me.id, me: S.me.id, decKey: S.keys.encPriv, verifyKey: await importSigPub(pin.sigPub) }));
+        }
+        preview = payload?.t === 'draft' ? payload.body : null;
       } catch { preview = null; }
     }
     S.typing.set(ev.from, { until: Date.now() + 6000, preview });

@@ -7,6 +7,7 @@
 // jeden Empfänger (und den Absender selbst) mit RSA-OAEP verschlüsselt. Der Umschlag wird
 // mit ECDSA signiert. Dateien: AES-256-GCM in 1-MiB-Blöcken (STREAM-artig, Kürzungsschutz).
 import { b64, unb64, utf8, fromUtf8, hex } from './util.js';
+import { newIdentity as newIk, b64 as rb64, padmeLen } from './ratchet.js';
 import { pkcs8RsaToJwk, pkcs8EcToJwk, spkiToRsa, spkiToEcXY, jsOaepEncrypt, jsOaepDecrypt, b64url } from './keycompat.js';
 
 const subtle = globalThis.crypto?.subtle;
@@ -35,7 +36,9 @@ export async function generateIdentity(bits) {
       : `Schlüsselerzeugung fehlgeschlagen: ${e.message}`);
   }
   const sig = await subtle.generateKey(EC, true, ['sign', 'verify']);
+  const ik = newIk();   // Ratchet-Identität v2 (Ed25519 + X25519) reist mit Backup, Tresor und QR-Paket
   return {
+    ik: { sig: rb64(ik.sigSeed), dh: rb64(ik.dhPriv) },
     v: 2,
     bits,
     encPub: b64(await subtle.exportKey('spki', enc.publicKey)),
@@ -141,7 +144,7 @@ export function parseRecoveryKey(text) {
     value = (value << 5) | B32.indexOf(ch); bits += 5;
     if (bits >= 8) { out[i++] = (value >>> (bits - 8)) & 255; bits -= 8; }
   }
-  return out;
+  return len != null && len < out.length ? out.subarray(0, len) : out;
 }
 
 async function recoveryMaterial(bytes) {
@@ -232,6 +235,15 @@ function chunkIv(prefix, i) {
 }
 
 export async function encryptFile(buf, onProgress) {
+  // Padding: Dateigröße verstecken (Padmé, ≤ 12 % Mehrgröße); die echte Länge steht nur in den Metadaten der Nachricht
+  const realLen = buf.byteLength;
+  const padded = padmeLen(realLen);
+  if (padded > realLen) {
+    const grown = new Uint8Array(padded);
+    grown.set(new Uint8Array(buf), 0);
+    for (let o = realLen; o < padded; o += 65536) crypto.getRandomValues(grown.subarray(o, Math.min(padded, o + 65536)));
+    buf = grown.buffer;
+  }
   const key = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
   const prefix = rand(8);
   const n = Math.max(1, Math.ceil(buf.byteLength / FILE_CHUNK));
@@ -245,10 +257,10 @@ export async function encryptFile(buf, onProgress) {
     onProgress?.((i + 1) / n);
   }
   const raw = await subtle.exportKey('raw', key);
-  return { blob: new Blob(parts, { type: 'application/octet-stream' }), key: b64(raw), nonce: b64(prefix), chunk: FILE_CHUNK };
+  return { blob: new Blob(parts, { type: 'application/octet-stream' }), key: b64(raw), nonce: b64(prefix), chunk: FILE_CHUNK, len: realLen, psize: padded };
 }
 
-export async function decryptFile(cipherBuf, { key, nonce, chunk }, onProgress) {
+export async function decryptFile(cipherBuf, { key, nonce, chunk, len }, onProgress) {
   const k = await subtle.importKey('raw', unb64(key), 'AES-GCM', false, ['decrypt']);
   const prefix = unb64(nonce);
   const encChunk = chunk + 16;
@@ -270,7 +282,7 @@ export async function decryptFile(cipherBuf, { key, nonce, chunk }, onProgress) 
     off += pt.byteLength;
     onProgress?.((i + 1) / n);
   }
-  return out;
+  return len != null && len < out.length ? out.subarray(0, len) : out;
 }
 
 // ---------------------------------------------------------------- Fingerabdrücke

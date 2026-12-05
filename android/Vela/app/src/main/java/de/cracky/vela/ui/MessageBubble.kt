@@ -484,6 +484,7 @@ private fun ViewOnceViewer(repo: Repo, c: Repo.ViewOnceContent, onClose: () -> U
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn),
     ) {
+        SecureWindow(onCaptureDetected = onClose)
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             val img = c.image
             if (img != null) {

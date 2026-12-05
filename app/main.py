@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import MutableHeaders
 
-from . import clientcache, config, db, maintenance, models_dl, security
+from . import clientcache, config, db, e2e, maintenance, models_dl, security
 from .security import limiter
 from .ws import manager
 
@@ -193,6 +193,7 @@ class SecurityMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+        e2e.platform_var.set("android" if headers.get("x-vela-client") == "android" else "web")
         raw_path, method, host = scope["path"], scope["method"], headers.get("host", "")
         root_path = scope.get("root_path", "")
         path = raw_path[len(root_path):] if root_path and raw_path.startswith(root_path) else raw_path
@@ -308,11 +309,12 @@ def totp_payload(secret: str, username: str) -> dict[str, str]:
 
 
 def issue_session(response: Response, user_id: str, full: bool) -> None:
+    plat = e2e.require_platform_ok(user_id)  # Web-Anmeldung nur, wenn der Nutzer den Web-Zugang aktiviert hat
     token = security.new_token()
     now = db.now_ms()
     with db.tx() as c:
-        c.execute("INSERT INTO sessions (token_hash, user_id, full, created_at, expires_at) VALUES (?,?,?,?,?)",
-                  (security.token_hash(token), user_id, int(full), now, now + config.SESSION_DAYS * DAY_MS))
+        c.execute("INSERT INTO sessions (token_hash, user_id, full, created_at, expires_at, platform) VALUES (?,?,?,?,?,?)",
+                  (security.token_hash(token), user_id, int(full), now, now + config.SESSION_DAYS * DAY_MS, plat))
     response.set_cookie(COOKIE, token, max_age=config.SESSION_DAYS * 86400, httponly=True,
                         secure=config.TLS_ENABLED, samesite="strict", path="/")
 
@@ -321,11 +323,14 @@ def lookup_session(token: str | None) -> dict[str, Any] | None:
     if not token:
         return None
     th = security.token_hash(token)
-    row = db.one("SELECT s.user_id, s.full, s.expires_at, u.username, u.blocked FROM sessions s "
-                 "JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", th)
+    row = db.one("SELECT s.user_id, s.full, s.expires_at, s.platform, s.device_id, u.username, u.blocked, u.web_access "
+                 "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?", th)
     if not row or row["expires_at"] < db.now_ms() or row["blocked"]:
         return None
-    return {"user_id": row["user_id"], "full": bool(row["full"]), "username": row["username"], "token_hash": th}
+    if row["platform"] == "web" and not row["web_access"]:
+        return None  # Web-Zugang wurde abgeschaltet
+    return {"user_id": row["user_id"], "full": bool(row["full"]), "username": row["username"], "token_hash": th,
+            "platform": row["platform"], "device_id": row["device_id"]}
 
 
 def get_session(request: Request) -> dict[str, Any]:
@@ -399,6 +404,9 @@ class RegisterIn(BaseModel):
     key_bits: int
     key_backup: str = Field(max_length=65536)
     recovery_auth: str = Field(pattern=r"^[a-f0-9]{64}$")
+    ik_sig: str | None = Field(default=None, max_length=64)   # Ratchet-Identität v2 (optional, aber empfohlen)
+    ik_dh: str | None = Field(default=None, max_length=64)
+    ik_bind: str | None = Field(default=None, max_length=128)
 
     @field_validator("username")
     @classmethod
@@ -433,6 +441,9 @@ class RecoverIn(BaseModel):
 
 
 class RotateIn(BaseModel):
+    ik_sig: str | None = Field(default=None, max_length=64)
+    ik_dh: str | None = Field(default=None, max_length=64)
+    ik_bind: str | None = Field(default=None, max_length=128)
     enc_pub: str = Field(max_length=4096)
     sig_pub: str = Field(max_length=512)
     key_bits: int
@@ -511,6 +522,8 @@ def register(body: RegisterIn, request: Request, response: Response):
     rate(f"reg:{client_ip(request)}", 10, 3600)
     validate_public_keys(body.enc_pub, body.sig_pub, body.key_bits)
     validate_backup(body.key_backup)
+    if body.ik_sig:
+        e2e.check_identity(body.ik_sig, body.ik_dh, body.ik_bind)
     uid = uuid.uuid4().hex
     secret = security.new_totp_secret()
     pw_hash = security.hash_password(body.password)
@@ -521,10 +534,10 @@ def register(body: RegisterIn, request: Request, response: Response):
                       (db.now_ms() - 600_000, body.username, body.email))
             c.execute(
                 "INSERT INTO users (id, username, email, pw_hash, totp_secret, enc_pub, sig_pub, key_bits, "
-                "key_backup, recovery_hash, settings, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "key_backup, recovery_hash, settings, created_at, web_access, ik_sig, ik_dh, ik_bind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, body.username, body.email, pw_hash, secret, body.enc_pub, body.sig_pub, body.key_bits,
                  body.key_backup, security.recovery_hash(body.recovery_auth), json.dumps(DEFAULT_SETTINGS),
-                 db.now_ms()))
+                 db.now_ms(), int(e2e.current_platform() == "web"), body.ik_sig, body.ik_dh, body.ik_bind))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "Nutzername oder E-Mail-Adresse ist bereits vergeben")
     issue_session(response, uid, full=False)
@@ -554,6 +567,7 @@ def login(body: LoginIn, request: Request, response: Response):
         raise HTTPException(401, "Anmeldedaten ungültig")
     if u["blocked"]:
         raise HTTPException(403, "Dieses Konto wurde gesperrt.")
+    e2e.require_platform_ok(u["id"])  # Web-Zugang nicht aktiviert -> klare Meldung, ohne den 2FA-Code zu verbrauchen
     if not u["totp_enabled"]:
         # Registrierung bzw. Wiederherstellung nicht abgeschlossen -> 2FA neu einrichten
         secret = security.new_totp_secret()
@@ -611,6 +625,8 @@ def me(sess: Session):
         "enc_pub": u["enc_pub"], "sig_pub": u["sig_pub"], "settings": user_settings(u["id"]),
         "created_at": u["created_at"], "about": u["about"], "avatar_version": u["avatar_version"],
         "cache_epoch": clientcache.epoch_for(u["id"]),
+        "web_access": bool(u["web_access"]), "platform": sess["platform"], "device_id": sess["device_id"],
+        "ik_sig": u["ik_sig"], "ik_dh": u["ik_dh"], "ik_bind": u["ik_bind"],
     }
 
 
@@ -627,6 +643,8 @@ def rotate_keys(body: RotateIn, sess: Full):
     rate(f"rotate:{sess['user_id']}", 5, 3600)
     validate_public_keys(body.enc_pub, body.sig_pub, body.key_bits)
     validate_backup(body.key_backup)
+    if body.ik_sig:
+        e2e.check_identity(body.ik_sig, body.ik_dh, body.ik_bind)
     u = db.one("SELECT totp_secret, totp_last_step, key_version FROM users WHERE id=?", sess["user_id"])
     step = security.verify_totp(u["totp_secret"], body.code, u["totp_last_step"])
     if step is None:
@@ -637,6 +655,9 @@ def rotate_keys(body: RotateIn, sess: Full):
                   (body.enc_pub, body.sig_pub, body.key_bits, body.key_backup,
                    security.recovery_hash(body.recovery_auth), step, sess["user_id"]))
         c.execute("UPDATE users SET vault_kdf=NULL, vault_blob=NULL, vault_auth=NULL, vault_at=NULL WHERE id=?", (sess["user_id"],))  # Tresor ungültig (neue Schlüssel)
+        if body.ik_sig:
+            c.execute("UPDATE users SET ik_sig=?, ik_dh=?, ik_bind=? WHERE id=?", (body.ik_sig, body.ik_dh, body.ik_bind, sess["user_id"]))
+            c.execute("DELETE FROM devices WHERE user_id=?", (sess["user_id"],))  # Prekeys der alten Identität verwerfen
     for r in db.all_("SELECT contact_id FROM contacts WHERE user_id=?", sess["user_id"]):
         manager.notify(r["contact_id"], {"type": "contact_update"})
     return {"key_version": u["key_version"] + 1}
@@ -715,7 +736,7 @@ def list_contacts(sess: Full):
         "AND silent=0 AND deleted_at IS NULL AND system IS NULL GROUP BY sender_id", me_)}
     out = []
     for r in db.all_("SELECT c.*, u.username, u.enc_pub, u.sig_pub, u.key_bits, u.key_version, u.about, "
-                     "u.avatar_version FROM contacts c JOIN users u ON u.id=c.contact_id WHERE c.user_id=?", me_):
+                     "u.avatar_version, u.ik_sig, u.ik_dh, u.ik_bind FROM contacts c JOIN users u ON u.id=c.contact_id WHERE c.user_id=?", me_):
         item = {"id": r["contact_id"], "username": r["username"], "status": r["status"],
                 "archived": bool(r["archived"]), "pinned": bool(r["pinned"]), "muted": bool(r["muted"]),
                 "since": r["created_at"], "unread": unread.get(r["contact_id"], 0), "last": None,
@@ -724,6 +745,7 @@ def list_contacts(sess: Full):
             # Öffentliche Schlüssel werden erst nach beidseitiger Zustimmung herausgegeben
             item.update(enc_pub=r["enc_pub"], sig_pub=r["sig_pub"], key_bits=r["key_bits"],
                         key_version=r["key_version"], about=r["about"], avatar_version=r["avatar_version"],
+                        ik_sig=r["ik_sig"], ik_dh=r["ik_dh"], ik_bind=r["ik_bind"],
                         online=is_visible_online(r["contact_id"]))
             last = db.one("SELECT * FROM messages WHERE ((sender_id=? AND recipient_id=?) OR "
                           "(sender_id=? AND recipient_id=?)) AND silent=0 AND expires_at > ? "
@@ -854,12 +876,22 @@ def send_message(body: SendIn, sess: Full):
     require_accepted(me_, body.to)
     try:
         env = json.loads(body.envelope)
-        assert isinstance(env, dict) and isinstance(env.get("k"), dict)
-        assert isinstance(env.get("iv"), str) and isinstance(env.get("ct"), str) and isinstance(env.get("sig"), str)
-        allowed = {body.to} if body.view_once else {body.to, me_}
-        assert body.to in env["k"] and set(env["k"]) <= allowed
-    except (ValueError, AssertionError):
+    except ValueError:
         raise HTTPException(400, "Ungültiger Nachrichten-Umschlag")
+    if isinstance(env, dict) and env.get("v") == 2:
+        # Ratchet-Protokoll v2 (Pakete je Gerät)
+        e2e.validate_envelope_v2(env, me_, sess.get("device_id"), body.to, body.view_once)
+    else:
+        # Altes Hybrid-Format nur noch, solange der Empfänger keine v2-Geräte hat (Downgrade-Schutz)
+        if e2e.devices_of(body.to):
+            raise HTTPException(426, "Der Empfänger nutzt das Ratchet-Protokoll – bitte die App aktualisieren")
+        try:
+            assert isinstance(env, dict) and isinstance(env.get("k"), dict)
+            assert isinstance(env.get("iv"), str) and isinstance(env.get("ct"), str) and isinstance(env.get("sig"), str)
+            allowed = {body.to} if body.view_once else {body.to, me_}
+            assert body.to in env["k"] and set(env["k"]) <= allowed
+        except (ValueError, AssertionError):
+            raise HTTPException(400, "Ungültiger Nachrichten-Umschlag")
     now = db.now_ms()
     ttl = db.one("SELECT ttl FROM contacts WHERE user_id=? AND contact_id=?", me_, body.to)["ttl"]
     try:
@@ -897,6 +929,8 @@ def mark_read(body: ReadIn, sess: Full):
 def mark_viewed(mid: str, sess: Full):
     """Einmalansicht wurde geöffnet: Ciphertext und Dateien werden sofort vom Server gelöscht."""
     me_ = sess["user_id"]
+    if sess.get("platform") != "android":
+        raise HTTPException(403, "Einmalansichten lassen sich nur in der Android-App öffnen")
     with db.tx() as c:
         row = c.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
         if not row or row["recipient_id"] != me_ or not row["view_once"]:
@@ -971,7 +1005,7 @@ async def upload_file(request: Request, sess: Full):
 def download_file(fid: str, sess: Full):
     if not HEX32.match(fid):
         raise HTTPException(404, "Datei nicht gefunden")
-    row = db.one("SELECT f.owner_id, f.status_id, m.recipient_id, m.deleted_at, m.viewed_at, s.expires_at AS s_exp, "
+    row = db.one("SELECT f.owner_id, f.status_id, m.recipient_id, m.deleted_at, m.viewed_at, m.view_once AS vo, s.expires_at AS s_exp, "
                  "g.group_id AS g_group, g.deleted_at AS g_deleted "
                  "FROM files f LEFT JOIN messages m ON m.id=f.message_id LEFT JOIN statuses s ON s.id=f.status_id "
                  "LEFT JOIN group_messages g ON g.id=f.group_message_id WHERE f.id=?", fid)
@@ -981,7 +1015,7 @@ def download_file(fid: str, sess: Full):
         if me_ == row["owner_id"]:
             allowed = True
         elif row["recipient_id"] == me_ and not row["deleted_at"] and not row["viewed_at"]:
-            allowed = True
+            allowed = not (row["vo"] and sess.get("platform") != "android")
         elif row["status_id"] and (row["s_exp"] or 0) > db.now_ms() and \
                 contact_status(me_, row["owner_id"]) == "accepted":
             allowed = True
@@ -1646,7 +1680,7 @@ async def websocket(ws: WebSocket):
     uid = sess["user_id"]
     await ws.accept()
     first = not manager.is_online(uid)
-    manager.add(uid, ws)
+    manager.add(uid, ws, sess["platform"])
     if first:
         await _broadcast_presence(uid, True)
     await anyio.to_thread.run_sync(touch_last_seen, uid)
@@ -1753,6 +1787,11 @@ from . import vault  # noqa: E402
 
 vault.init(app, {"COOKIE": COOKIE, "lookup_session": lookup_session, "issue_session": issue_session,
                  "rate": rate, "client_ip": client_ip})
+
+
+# ---- Ratchet-Protokoll v2: Identität, Geräte, Prekey-Bundles, Web-Zugang (/api/keys/*, /api/devices*, /api/me/web-access)
+e2e.init(app, {"full_session": full_session, "rate": rate, "manager": manager, "contact_status": contact_status,
+               "verify_totp": security.verify_totp, "close_platform_from_thread": manager.close_platform_from_thread})
 
 
 # ---- Web-Push (Benachrichtigungen bei geschlossener App) und /sw.js – vor der SPA-Catch-all-Route
