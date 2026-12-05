@@ -1,14 +1,23 @@
-venv/
-data/
-app/__pycache__/
-totp
-android/Vela/*.iml
-android/Vela/.gradle/
-android/Vela/local.properties
-android/Vela/.idea/
-android/Vela/build/
-android/Vela/app/build/
-android/Vela/.DS_Store
-android/Vela/captures/
-android/Vela/.gradle/8.9/fileHashes/fileHashes.lock
-android/Vela/.idea/misc.xml
+# Python / Backend
+/venv/
+/data/
+/totp
+__pycache__/
+*.py[cod]
+
+# Android Studio / Gradle
+**/.gradle/
+**/.idea/
+**/.kotlin/
+**/.cxx/
+**/.externalNativeBuild/
+android/**/build/
+android/**/captures/
+android/**/local.properties
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+*.hprof
+.DS_Store
