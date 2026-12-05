@@ -1,2 +1,4 @@
 hash-wasm (argon2.umd.min.js): MIT License, (c) Dani Biro, https://github.com/Daninet/hash-wasm
 jsQR (jsQR.js): Apache License 2.0, (c) Cosmo Wolfe, https://github.com/cozmo/jsQR
+vela-noble.js – gebündelt aus @noble/curves 2.4.0, @noble/hashes 2.4.0, @noble/post-quantum 0.7.1 (Paul Miller, MIT-Lizenz).
+Enthält X25519, Ed25519, ML-KEM-768 (FIPS 203), HKDF/HMAC/SHA-256. Quellen: https://github.com/paulmillr/noble-curves, noble-hashes, noble-post-quantum

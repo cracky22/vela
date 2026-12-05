@@ -96,7 +96,7 @@ class Api(private val prefs: SharedPreferences) {
             method == "GET" || method == "HEAD" -> null
             else -> ByteArray(0).toRequestBody(null)
         }
-        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").method(method, rb).build()
+        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").header("X-Vela-Client", "android").method(method, rb).build()
         try {
             client.newCall(req).execute().use { res ->
                 val text = res.body?.string().orEmpty()
@@ -110,7 +110,7 @@ class Api(private val prefs: SharedPreferences) {
 
     /** Sendet rohe Bytes (z. B. JPEG-Profilbild). */
     suspend fun postRaw(path: String, bytes: ByteArray, contentType: String): JSONObject = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").post(bytes.toRequestBody(contentType.toMediaType())).build()
+        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").header("X-Vela-Client", "android").post(bytes.toRequestBody(contentType.toMediaType())).build()
         try {
             client.newCall(req).execute().use { res ->
                 val text = res.body?.string().orEmpty()
@@ -158,7 +158,7 @@ class Api(private val prefs: SharedPreferences) {
                 }
             }
         }
-        val req = Request.Builder().url(url("/files")).header("X-Requested-With", "vela").post(body).build()
+        val req = Request.Builder().url(url("/files")).header("X-Requested-With", "vela").header("X-Vela-Client", "android").post(body).build()
         try {
             client.newCall(req).await().use { res ->
                 val text = res.body?.string().orEmpty()
@@ -171,7 +171,7 @@ class Api(private val prefs: SharedPreferences) {
     }
 
     suspend fun download(path: String, dst: File, onProgress: (Float) -> Unit = {}) = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").build()
+        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").header("X-Vela-Client", "android").build()
         try {
             client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) throw ApiError(res.code, if (res.code == 404) "Datei nicht mehr verfügbar" else "Download fehlgeschlagen")
@@ -199,7 +199,7 @@ class Api(private val prefs: SharedPreferences) {
 
     /** Rohdaten (z. B. Profilbilder). Null, wenn nicht vorhanden. */
     suspend fun bytes(path: String): ByteArray? = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").build()
+        val req = Request.Builder().url(url(path)).header("X-Requested-With", "vela").header("X-Vela-Client", "android").build()
         try {
             client.newCall(req).execute().use { res -> if (res.isSuccessful) res.body?.bytes() else null }
         } catch (e: IOException) {

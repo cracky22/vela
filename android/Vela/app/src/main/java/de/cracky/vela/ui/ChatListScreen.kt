@@ -48,7 +48,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -91,7 +91,6 @@ fun ChatListScreen(repo: Repo, onSettings: () -> Unit) {
     var newGroup by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val fabExpanded by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     val accepted = convs.filter { it.status == "accepted" }
     val requests = convs.filter { it.status != "accepted" }
@@ -109,9 +108,8 @@ fun ChatListScreen(repo: Repo, onSettings: () -> Unit) {
         .sortedWith(compareByDescending<Conv> { it.pinned }.thenByDescending { it.last?.ts ?: it.since })
 
     Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
+            TopAppBar(
                 title = { Text("Vela", fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton({ haptics.light(); searching = !searching; if (!searching) query = "" }) {
@@ -124,11 +122,10 @@ fun ChatListScreen(repo: Repo, onSettings: () -> Unit) {
                         DropdownMenuItem({ Text("Einstellungen") }, { menu = false; onSettings() })
                     }
                 },
-                colors = TopAppBarDefaults.largeTopAppBarColors(
+                colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background,
                 ),
-                scrollBehavior = scrollBehavior,
             )
         },
         floatingActionButton = {

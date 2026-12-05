@@ -2,15 +2,16 @@
 //   identity : eigene (nicht exportierbare) Schlüssel pro Nutzer
 //   pins     : angeheftete Schlüssel der Kontakte (Trust on First Use + Verifizierung)
 //   cache    : entschlüsselte Nachrichteninhalte (spart erneute RSA-Operationen)
+//   e2e      : Ratchet-Sitzungen, Prekeys und Identität v2 (verschlüsselt mit gerätegebundenem Schlüssel)
 //   kv       : Einstellungen dieses Geräts (Theme, Transkription, ausgeblendete Nachrichten)
 const DB_NAME = 'vela';
-const STORES = ['identity', 'pins', 'cache', 'kv'];
+const STORES = ['identity', 'pins', 'cache', 'kv', 'e2e'];
 let dbp = null;
 
 function open() {
   if (!dbp) {
     dbp = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
+      const req = indexedDB.open(DB_NAME, 2);
       req.onupgradeneeded = () => { for (const s of STORES) if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s); };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);

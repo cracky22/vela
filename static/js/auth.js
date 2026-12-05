@@ -12,6 +12,18 @@ import { version } from './version.js';
 import { vaultLogin, unlockFromVault, vaultUnlockSlot } from './vault.js';
 import { renderQrLogin } from './qrlink.js';
 
+import { ed25519 } from './vendor/vela-noble.js';
+import { b64 as rb64, unb64 as runb64, concat as rconcat } from './ratchet.js';
+
+/** Öffentliche Ratchet-Identität (Ed25519 + X25519-Bindung) für Registrierung/Rotation. */
+async function ikFields(identity) {
+  if (!identity.ik) return {};
+  const { x25519 } = await import('./vendor/vela-noble.js');
+  const seed = runb64(identity.ik.sig), dhPriv = runb64(identity.ik.dh);
+  const dhPub = x25519.getPublicKey(dhPriv);
+  return { ik_sig: rb64(ed25519.getPublicKey(seed)), ik_dh: rb64(dhPub), ik_bind: rb64(ed25519.sign(rconcat(new TextEncoder().encode('vela-ik-bind-v1'), dhPub), seed)) };
+}
+
 let root, onAuthenticated;
 export function initAuth(rootEl, cb) { root = rootEl; onAuthenticated = cb; }
 
@@ -144,7 +156,7 @@ async function generateAndRegister(data) {
     const res = await api('/auth/register', {
       method: 'POST',
       body: { username: data.username, email: data.email, password: data.password, enc_pub: identity.encPub, sig_pub: identity.sigPub,
-        key_bits: data.bits, key_backup: backup, recovery_auth: authHex },
+        key_bits: data.bits, key_backup: backup, recovery_auth: authHex, ...(await ikFields(identity)) },
     });
     await saveIdentity(res.user_id, identity, 1);
     clearInterval(timer);
@@ -297,7 +309,7 @@ export async function startRotate({ fromRestore = false, onCancel } = {}) {
           const identity = await generateIdentity(bits);
           const recovery = newRecoveryKey();
           const { backup, authHex } = await makeBackup(identity, recovery.bytes, S.me.username);
-          const res = await api('/keys/rotate', { method: 'POST', body: { enc_pub: identity.encPub, sig_pub: identity.sigPub, key_bits: bits, key_backup: backup, recovery_auth: authHex, code: c.input.value.replace(/\s/g, '') } });
+          const res = await api('/keys/rotate', { method: 'POST', body: { enc_pub: identity.encPub, sig_pub: identity.sigPub, key_bits: bits, key_backup: backup, recovery_auth: authHex, ...(await ikFields(identity)), code: c.input.value.replace(/\s/g, '') } });
           await saveIdentity(S.me.id, identity, res.key_version);
           renderRecoveryKey(recovery.text, S.me.username, onAuthenticated, { title: 'Neuer Wiederherstellungsschlüssel' });
         } catch (ex) { err.set(ex.message); submit.disabled = false; prog.el.hidden = true; }
